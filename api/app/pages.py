@@ -15,6 +15,8 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import redis.asyncio as aioredis
+
 from .db import get_session
 from . import dbstats
 
@@ -26,6 +28,38 @@ PAGE_SIZE = 20
 router = APIRouter()
 
 DB_STATS = os.environ.get("DB_STATS", "") == "1"
+
+REDIS_URL = os.environ.get("REDIS_URL", "")
+CACHE_TTL = 600
+_redis = aioredis.from_url(REDIS_URL, decode_responses=True) if REDIS_URL else None
+
+
+def _schedule_key(service_id: int, start_day: date) -> str:
+    return f"schedule:{service_id}:{start_day.isoformat()}"
+
+
+async def _invalidate_schedule(service_id: int) -> None:
+    """Remove all cached schedule grids for the service (all window start dates)."""
+    if _redis is None:
+        return
+    async for key in _redis.scan_iter(match=f"schedule:{service_id}:*",
+                                      count=200):
+        await _redis.delete(key)
+
+
+def _slot_to_dict(row) -> dict:
+    return {"id": row["id"], "specialist_id": row["specialist_id"],
+            "starts_at": row["starts_at"].isoformat(),
+            "ends_at": row["ends_at"].isoformat(),
+            "specialist_name": row["specialist_name"],
+            "speciality": row["speciality"]}
+
+
+def _dict_to_slot(d: dict) -> dict:
+    d = dict(d)
+    d["starts_at"] = datetime.fromisoformat(d["starts_at"])
+    d["ends_at"] = datetime.fromisoformat(d["ends_at"])
+    return d
 
 
 def _stats_response(response):
@@ -183,13 +217,25 @@ async def free_slots(request: Request, session: AsyncSession = Depends(get_sessi
     date_from = request.query_params.get("from", "")
     if not service_id:
         return RedirectResponse("/", status_code=302)
+    start_day = date.fromisoformat(date_from) if date_from else date.today()
+    cache_key = _schedule_key(int(service_id), start_day)
+    cached = None
+    if _redis is not None:
+        try:
+            raw = await _redis.get(cache_key)
+            cached = json.loads(raw) if raw else None
+        except Exception:
+            log.warning("redis get failed", exc_info=True)
+    if cached is not None:
+        return render(request, "slots.html", user,
+                      service=cached["service"],
+                      slots=[_dict_to_slot(s) for s in cached["slots"]],
+                      date_from=start_day.isoformat())
     service = (await session.execute(text("""
         SELECT id, name, duration_min FROM services WHERE id = :id
     """), {"id": int(service_id)})).mappings().first()
     if not service:
         return RedirectResponse("/", status_code=302)
-    # Окно поиска: неделя от указанной даты (или от сегодня).
-    start_day = date.fromisoformat(date_from) if date_from else date.today()
     window_start = datetime.combine(start_day, datetime.min.time())
     window_end = window_start + timedelta(days=7)
     slots = (await session.execute(text("""
@@ -203,6 +249,13 @@ async def free_slots(request: Request, session: AsyncSession = Depends(get_sessi
          ORDER BY sl.starts_at
     """), {"service": int(service_id), "wstart": window_start,
            "wend": window_end})).mappings().all()
+    if _redis is not None:
+        try:
+            await _redis.set(cache_key, json.dumps(
+                {"service": dict(service),
+                 "slots": [_slot_to_dict(s) for s in slots]}), ex=CACHE_TTL)
+        except Exception:
+            log.warning("redis set failed", exc_info=True)
     # Каждой услуге соответствует своё множество специалистов: показать
     # только тех, кто её оказывает.
     return render(request, "slots.html", user, service=dict(service),
@@ -242,6 +295,11 @@ async def book(request: Request, slot_id: int = Form(...),
     if overlap:
         return JSONResponse({"error": "slot_overlap"}, status_code=409)
 
+    taken = (await session.execute(text(
+        "UPDATE slots SET status = 'booked' WHERE id = :id AND status = 'free'"
+    ), {"id": slot_id})).rowcount
+    if not taken:
+        return JSONResponse({"error": "slot_busy"}, status_code=409)
     new_id = (await session.execute(text("""
         INSERT INTO appointments (client_login, client_name, slot_id,
                                   status, created_at, cancelled_at)
@@ -249,10 +307,8 @@ async def book(request: Request, slot_id: int = Form(...),
         RETURNING id
     """), {"login": user["login"], "name": client_name or user["full_name"],
            "slot": slot_id})).scalar_one()
-    (await session.execute(text(
-        "UPDATE slots SET status = 'booked' WHERE id = :id"
-    ), {"id": slot_id}))
     await session.commit()
+    await _invalidate_schedule(slot["service_id"])
     return JSONResponse({"ok": True, "appointment_id": new_id}, status_code=201)
 
 
@@ -263,8 +319,11 @@ async def cancel(request: Request, appointment_id: int = Form(...),
     if not user:
         return RedirectResponse("/login", status_code=302)
     row = (await session.execute(text("""
-        SELECT a.id, a.slot_id, a.status, a.client_login
-          FROM appointments a WHERE a.id = :id
+        SELECT a.id, a.slot_id, a.status, a.client_login,
+               sl.service_id AS service_id
+          FROM appointments a
+          JOIN slots sl ON sl.id = a.slot_id
+         WHERE a.id = :id
     """), {"id": appointment_id})).mappings().first()
     if not row or row["client_login"] != user["login"]:
         return JSONResponse({"error": "not_found"}, status_code=404)
@@ -278,6 +337,7 @@ async def cancel(request: Request, appointment_id: int = Form(...),
         "UPDATE slots SET status = 'free' WHERE id = :id"
     ), {"id": row["slot_id"]}))
     await session.commit()
+    await _invalidate_schedule(row["service_id"])
     return JSONResponse({"ok": True}, status_code=200)
 
 

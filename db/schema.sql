@@ -52,3 +52,6 @@ INSERT INTO users (login, password, full_name) VALUES
     ('demo', 'demo', 'Демо Пользователь'),
     ('manager', 'manager', 'Диспетчер Расписания')
 ON CONFLICT (login) DO NOTHING;
+
+CREATE INDEX idx_appointments_client_created
+    ON appointments (client_login, created_at DESC);

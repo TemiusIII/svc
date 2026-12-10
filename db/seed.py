@@ -194,6 +194,7 @@ async def main():
     if mode in ("small", "full"):
         await recreate(conn)
         await fill(conn, SMALL if mode == "small" else FULL)
+        await conn.execute("ANALYZE")
         print(f"наполнение {mode}: готово")
     await counts(conn)
     await conn.close()
